@@ -155,3 +155,18 @@ if(ENABLE_SANITIZERS)
     target_link_options(test_telemetry PRIVATE -fsanitize=address,undefined)
 endif()
 add_test(NAME test_telemetry COMMAND test_telemetry)
+
+# Encoder driver test: compiles the driver together with the test-only QEI mock
+add_executable(test_encoder
+    tests/test_encoder.c
+    tests/mock_qei_sync.c
+    App/Drivers/encoder/encoder.c
+)
+target_include_directories(test_encoder PRIVATE App/Drivers/encoder App/BSP Sim/Mocks tests)
+target_link_libraries(test_encoder PRIVATE m)
+target_compile_options(test_encoder PRIVATE -Wall -Wextra -Wshadow -g -O0)
+if(ENABLE_SANITIZERS)
+    target_compile_options(test_encoder PRIVATE -fsanitize=address,undefined)
+    target_link_options(test_encoder PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME test_encoder COMMAND test_encoder)
