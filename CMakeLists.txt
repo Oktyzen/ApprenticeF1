@@ -49,7 +49,6 @@ add_library(sim_mocks STATIC
     Sim/Mocks/mock_hal.c
     Sim/Mocks/mock_gpio.c
     Sim/Mocks/mock_qei.c
-    Sim/Mocks/mock_uart.c
 )
 target_include_directories(sim_mocks PUBLIC Sim/Mocks)
 target_link_libraries(sim_mocks PUBLIC freertos_posix)
@@ -72,20 +71,12 @@ target_include_directories(app_ema PUBLIC App/Modules/ema)
 target_link_libraries(app_ema PUBLIC m)
 target_compile_options(app_ema PRIVATE -Wall -Wextra -Wshadow -Werror -g -O0)
 
-# PID module
-add_library(app_pid STATIC
-    App/Modules/pid/pid.c
-)
-target_include_directories(app_pid PUBLIC App/Modules/pid)
-target_link_libraries(app_pid PUBLIC m)
-target_compile_options(app_pid PRIVATE -Wall -Wextra -Wshadow -Werror -g -O0)
-
 # Encoder driver (isolated)
 add_library(app_encoder STATIC
     App/Drivers/encoder/encoder.c
 )
-target_include_directories(app_encoder PUBLIC App/Drivers/encoder App/BSP)
-target_link_libraries(app_encoder PRIVATE m)
+target_include_directories(app_encoder PUBLIC App/Drivers/encoder App/BSP App/Inc)
+target_link_libraries(app_encoder PRIVATE m sim_stubs)  # sim_stubs provides QEI_Init/QEI_GetCount in the simulator
 target_include_directories(app_encoder PRIVATE Sim/Mocks)
 target_compile_options(app_encoder PRIVATE -Wall -Wextra -Wshadow -Werror -g -O0)
 
@@ -95,17 +86,15 @@ add_library(app STATIC
     App/Src/app_main.c
 )
 target_include_directories(app PUBLIC App/Inc App/BSP)
-target_link_libraries(app PUBLIC app_core app_ema app_pid app_encoder freertos_posix sim_mocks)
+target_link_libraries(app PUBLIC app_core app_ema app_encoder freertos_posix sim_mocks)
 target_compile_options(app PRIVATE -Wall -Wextra -g -O0)
 
 # driver stubs
 add_library(sim_stubs STATIC
     Sim/Stubs/sim_gpio_ext.c
     Sim/Stubs/sim_servo.c
-    Sim/Stubs/sim_motor.c
     Sim/Stubs/sim_qei.c
     Sim/Stubs/sim_uart_tx.c
-    Sim/Stubs/sim_uart_rx.c
 )
 target_include_directories(sim_stubs PUBLIC Sim/Stubs)
 target_include_directories(sim_stubs PRIVATE App/Inc App/BSP Sim Sim/Mocks)
@@ -113,7 +102,7 @@ target_link_libraries(sim_stubs PUBLIC sim_mocks sim_proto freertos_posix)
 target_compile_options(sim_stubs PRIVATE -Wall -Wextra -g -O0)
 
 # Active plant wiring (swap this single line for future scenes/tasks)
-set(SIM_PLANT_SRC Sim/Plants/plant_pid.c CACHE FILEPATH "Selected sim plant source")
+set(SIM_PLANT_SRC Sim/Plants/plant_encoder.c CACHE FILEPATH "Selected sim plant source")
 
 # Simulator executable
 add_executable(sim_app
@@ -155,3 +144,29 @@ if(ENABLE_SANITIZERS)
     target_link_options(test_telemetry PRIVATE -fsanitize=address,undefined)
 endif()
 add_test(NAME test_telemetry COMMAND test_telemetry)
+
+# Encoder driver test: compiles the driver together with the test-only QEI mock
+add_executable(test_encoder
+    tests/test_encoder.c
+    tests/mock_qei_sync.c
+    App/Drivers/encoder/encoder.c
+)
+target_include_directories(test_encoder PRIVATE App/Drivers/encoder App/Inc Sim/Mocks tests)
+target_link_libraries(test_encoder PRIVATE m)
+target_compile_options(test_encoder PRIVATE -Wall -Wextra -Wshadow -g -O0)
+if(ENABLE_SANITIZERS)
+    target_compile_options(test_encoder PRIVATE -fsanitize=address,undefined)
+    target_link_options(test_encoder PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME test_encoder COMMAND test_encoder)
+
+# EMA filter test: pure C, links only the isolated EMA module
+add_executable(test_ema tests/test_ema.c App/Modules/ema/ema.c)
+target_include_directories(test_ema PRIVATE App/Modules/ema)
+target_link_libraries(test_ema PRIVATE m)
+target_compile_options(test_ema PRIVATE -Wall -Wextra -Wshadow -g -O0)
+if(ENABLE_SANITIZERS)
+    target_compile_options(test_ema PRIVATE -fsanitize=address,undefined)
+    target_link_options(test_ema PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME test_ema COMMAND test_ema)
