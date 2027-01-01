@@ -85,7 +85,7 @@ add_library(app_encoder STATIC
     App/Drivers/encoder/encoder.c
 )
 target_include_directories(app_encoder PUBLIC App/Drivers/encoder App/BSP)
-target_link_libraries(app_encoder PRIVATE m)
+target_link_libraries(app_encoder PRIVATE m sim_stubs)  # sim_stubs provides QEI_Init/QEI_GetCount in the simulator
 target_include_directories(app_encoder PRIVATE Sim/Mocks)
 target_compile_options(app_encoder PRIVATE -Wall -Wextra -Wshadow -Werror -g -O0)
 

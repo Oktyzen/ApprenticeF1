@@ -1,7 +1,11 @@
 #include "app_main.h"
+#include "ema.h"
+#include "encoder.h"
 #include "gpio_ext.h"
 #include "profiler.h"
 #include "servo.h"
+#include "telemetry.h"
+#include "uart_tx.h"
 #include "stm32f1xx_hal.h"
 #include "cmsis_os2.h"
 
@@ -27,12 +31,18 @@
 #define ARM_MAX_RATE_DPS  60.0f
 #define ARM_SAFE_ANGLE     0.0f
 
+/* Task 2: encoder velocity smoothing (tuned in PlotJuggler) */
+#define VEL_EMA_ALPHA      0.2f
+#define TELEM_CHANNELS     3U          /* angle_deg, raw_vel_deg_s, ema_vel_deg_s */
+
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
 #define NUM_WAYPOINTS (sizeof(k_waypoints_deg) / sizeof(k_waypoints_deg[0]))
 
 /* Shared hardware handles */
 static TIM_HandleTypeDef s_htim2 = { .Instance = TIM2 };
+static TIM_HandleTypeDef  s_htim3  = { .Instance = TIM3 };     /* encoder (QEI) */
+static UART_HandleTypeDef s_huart1 = { .Instance = USART1 };   /* telemetry out */
 static Servo_t           s_arm;
 static osThreadId_t      s_motion_thread = NULL;   /* set once in App_Init */
 
@@ -68,6 +78,11 @@ static void MotionTask(void* arg) {
     Profiler_t prof;
     Profiler_Init(&prof, ARM_SAFE_ANGLE, ARM_MAX_RATE_DPS);
 
+    Encoder_t enc;
+    Ema_t     vel_filter;
+    (void)Encoder_Init(&enc, &s_htim3);
+    (void)Ema_Init(&vel_filter, VEL_EMA_ALPHA);
+
     uint32_t   next_tick  = osKernelGetTickCount();
     uint32_t   last_tick  = next_tick;
     uint32_t   last_blink = next_tick;
@@ -97,6 +112,21 @@ static void MotionTask(void* arg) {
         if (((flags & osFlagsError) == 0U) && ((flags & FLAG_SAFETY_TRIP) != 0U)) {
             step = 0U;
             Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
+        }
+
+        /* Task 2: measure the real arm, smooth the velocity, stream telemetry */
+        if (Encoder_Update(&enc, dt) == ENCODER_OK) {
+            float angle_deg     = Encoder_GetAngleDeg(&enc);
+            float raw_vel_deg_s = Encoder_GetVelocityDegS(&enc);
+            float ema_vel_deg_s = Ema_Update(&vel_filter, raw_vel_deg_s);
+
+            const float telem[TELEM_CHANNELS] = { angle_deg, raw_vel_deg_s, ema_vel_deg_s };
+            uint8_t     frame[TELEMETRY_FRAME_SIZE(TELEM_CHANNELS)];
+            size_t      frame_len = Telemetry_PackFrame(frame, sizeof(frame), now,
+                                                        telem, (uint8_t)TELEM_CHANNELS);
+            if (frame_len > 0U) {
+                UART_SendBytes(&s_huart1, frame, (uint16_t)frame_len);
+            }
         }
 
         float cmd_deg = Profiler_Update(&prof, dt);
