@@ -9,6 +9,7 @@
 #include "stm32f1xx_hal.h"
 #include "cmsis_os2.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -33,7 +34,17 @@
 
 /* Task 2: encoder velocity smoothing (tuned in PlotJuggler) */
 #define VEL_EMA_ALPHA      0.2f
-#define TELEM_CHANNELS     3U          /* angle_deg, raw_vel_deg_s, ema_vel_deg_s */
+
+/* Task 2.3: overspeed / disturbance guard, based on the FILTERED encoder velocity.
+ * Normal profiled moves run at 60 deg/s (EMA peaks ~70 deg/s with jitter),
+ * a shove jumps >= 10 deg in one step (hundreds of deg/s), so 100 deg/s
+ * separates them with margin on both sides. */
+#define OVERSPEED_DEG_S          100.0f  /* trip when |ema velocity| exceeds this [deg/s] */
+#define GUARD_CLEAR_ANGLE_DEG      2.0f  /* clear once within this of 0 deg [deg]          */
+#define GUARD_CLEAR_VEL_DEG_S      5.0f  /* ... and slower than this [deg/s]               */
+
+/* Telemetry channels, in order (use the same order in telemetry_bridge --fields) */
+#define TELEM_CHANNELS     5U          /* angle, raw_vel, ema_vel, cmd_vel, fault */
 
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
@@ -45,8 +56,11 @@ static TIM_HandleTypeDef  s_htim3  = { .Instance = TIM3 };     /* encoder (QEI) 
 static UART_HandleTypeDef s_huart1 = { .Instance = USART1 };   /* telemetry out */
 static Servo_t           s_arm;
 static osThreadId_t      s_motion_thread = NULL;   /* set once in App_Init */
+static osThreadId_t      s_safety_thread = NULL;   /* set once in App_Init */
 
 #define FLAG_SAFETY_TRIP  0x0001U              /* SafetyTask -> MotionTask */
+#define FLAG_FAULT_SET    0x0002U              /* MotionTask -> SafetyTask: guard tripped, led_1 ON  */
+#define FLAG_FAULT_CLEAR  0x0004U              /* MotionTask -> SafetyTask: guard cleared, led_1 may go OFF */
 
 typedef struct {
     bool     stable;
@@ -88,6 +102,8 @@ static void MotionTask(void* arg) {
     uint32_t   last_blink = next_tick;
     uint8_t    step       = 0U;
     Debounce_t cycle_btn;
+    bool       guard_tripped = false;            /* overspeed guard latched (local, not shared) */
+    float      prev_cmd_deg  = ARM_SAFE_ANGLE;   /* last servo command, for cmd_vel telemetry */
 
     Debounce_Init(&cycle_btn, false, next_tick);
 
@@ -102,7 +118,7 @@ static void MotionTask(void* arg) {
         }
 
         bool raw_cycle = (GPIOExt_ReadPin(BTN_CYCLE_PORT, BTN_CYCLE_PIN) != 0U);
-        if (Debounce_Update(&cycle_btn, raw_cycle, now)) {
+        if (Debounce_Update(&cycle_btn, raw_cycle, now) && !guard_tripped) {
             step = (uint8_t)((step + 1U) % NUM_WAYPOINTS);
             Profiler_SetTarget(&prof, k_waypoints_deg[step]);
         }
@@ -114,23 +130,49 @@ static void MotionTask(void* arg) {
             Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
         }
 
-        /* Task 2: measure the real arm, smooth the velocity, stream telemetry */
-        if (Encoder_Update(&enc, dt) == ENCODER_OK) {
-            float angle_deg     = Encoder_GetAngleDeg(&enc);
-            float raw_vel_deg_s = Encoder_GetVelocityDegS(&enc);
-            float ema_vel_deg_s = Ema_Update(&vel_filter, raw_vel_deg_s);
+        /* Task 2: measure the real arm and smooth its velocity */
+        bool  enc_ok        = (Encoder_Update(&enc, dt) == ENCODER_OK);
+        float angle_deg     = Encoder_GetAngleDeg(&enc);
+        float raw_vel_deg_s = Encoder_GetVelocityDegS(&enc);
+        float ema_vel_deg_s = enc_ok ? Ema_Update(&vel_filter, raw_vel_deg_s)
+                                     : Ema_Get(&vel_filter);
 
-            const float telem[TELEM_CHANNELS] = { angle_deg, raw_vel_deg_s, ema_vel_deg_s };
-            uint8_t     frame[TELEMETRY_FRAME_SIZE(TELEM_CHANNELS)];
-            size_t      frame_len = Telemetry_PackFrame(frame, sizeof(frame), now,
-                                                        telem, (uint8_t)TELEM_CHANNELS);
-            if (frame_len > 0U) {
-                UART_SendBytes(&s_huart1, frame, (uint16_t)frame_len);
-            }
+        /* Task 2.3: overspeed guard. The profiler only knows what it commanded,
+         * so an external shove is invisible to it; the encoder sees it. */
+        if (enc_ok && !guard_tripped && (fabsf(ema_vel_deg_s) > OVERSPEED_DEG_S)) {
+            guard_tripped = true;
+            step          = 0U;
+            /* Restart the ramp from where the arm REALLY is, then retract to 0 deg.
+             * MotionTask stays the sole servo owner (Task 1 rule). */
+            Profiler_Init(&prof, angle_deg, ARM_MAX_RATE_DPS);
+            Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
+            (void)osThreadFlagsSet(s_safety_thread, FLAG_FAULT_SET);
+        } else if (enc_ok && guard_tripped &&
+                   (fabsf(angle_deg - ARM_SAFE_ANGLE) < GUARD_CLEAR_ANGLE_DEG) &&
+                   (fabsf(ema_vel_deg_s) < GUARD_CLEAR_VEL_DEG_S)) {
+            guard_tripped = false;                 /* back at 0 deg and still */
+            (void)osThreadFlagsSet(s_safety_thread, FLAG_FAULT_CLEAR);
         }
 
         float cmd_deg = Profiler_Update(&prof, dt);
         Servo_SetAngle(&s_arm, cmd_deg);   /* MotionTask is the sole servo owner */
+
+        /* Profiler's own idea of speed: stays 0 during a shove */
+        float cmd_vel_deg_s = (dt > 0.0f) ? ((cmd_deg - prev_cmd_deg) / dt) : 0.0f;
+        prev_cmd_deg        = cmd_deg;
+
+        if (enc_ok) {
+            const float telem[TELEM_CHANNELS] = {
+                angle_deg, raw_vel_deg_s, ema_vel_deg_s, cmd_vel_deg_s,
+                guard_tripped ? 1.0f : 0.0f
+            };
+            uint8_t frame[TELEMETRY_FRAME_SIZE(TELEM_CHANNELS)];
+            size_t  frame_len = Telemetry_PackFrame(frame, sizeof(frame), now,
+                                                    telem, (uint8_t)TELEM_CHANNELS);
+            if (frame_len > 0U) {
+                UART_SendBytes(&s_huart1, frame, (uint16_t)frame_len);
+            }
+        }
 
         next_tick += MOTION_PERIOD_MS;
         (void)osDelayUntil(next_tick);
@@ -140,8 +182,9 @@ static void MotionTask(void* arg) {
 static void SafetyTask(void* arg) {
     (void)arg;
 
-    uint32_t   next_tick = osKernelGetTickCount();
+    uint32_t   next_tick    = osKernelGetTickCount();
     Debounce_t limit_btn;
+    bool       fault_active = false;   /* overspeed fault reported by MotionTask (local) */
 
     Debounce_Init(&limit_btn, false, next_tick);
 
@@ -151,9 +194,20 @@ static void SafetyTask(void* arg) {
 
         (void)Debounce_Update(&limit_btn, raw_limit, now);
 
+        /* Fault events from MotionTask (CLEAR first, so a SET in the same period wins) */
+        uint32_t flags = osThreadFlagsWait(FLAG_FAULT_SET | FLAG_FAULT_CLEAR, osFlagsWaitAny, 0U);
+        if ((flags & osFlagsError) == 0U) {
+            if ((flags & FLAG_FAULT_CLEAR) != 0U) { fault_active = false; }
+            if ((flags & FLAG_FAULT_SET)   != 0U) { fault_active = true;  }
+        }
+
         if (limit_btn.stable) {
-            GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
             (void)osThreadFlagsSet(s_motion_thread, FLAG_SAFETY_TRIP);
+        }
+
+        /* SafetyTask is the sole owner of led_1: ON for limit switch OR overspeed fault */
+        if (limit_btn.stable || fault_active) {
+            GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
         } else {
             GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
         }
@@ -181,5 +235,5 @@ void App_Init(void) {
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
 
     s_motion_thread = osThreadNew(MotionTask, NULL, &s_motion_attr);
-    (void)osThreadNew(SafetyTask, NULL, &s_safety_attr);
+    s_safety_thread = osThreadNew(SafetyTask, NULL, &s_safety_attr);
 }
