@@ -75,7 +75,7 @@ target_compile_options(app_ema PRIVATE -Wall -Wextra -Wshadow -Werror -g -O0)
 add_library(app_encoder STATIC
     App/Drivers/encoder/encoder.c
 )
-target_include_directories(app_encoder PUBLIC App/Drivers/encoder App/BSP)
+target_include_directories(app_encoder PUBLIC App/Drivers/encoder App/BSP App/Inc)
 target_link_libraries(app_encoder PRIVATE m sim_stubs)  # sim_stubs provides QEI_Init/QEI_GetCount in the simulator
 target_include_directories(app_encoder PRIVATE Sim/Mocks)
 target_compile_options(app_encoder PRIVATE -Wall -Wextra -Wshadow -Werror -g -O0)
@@ -151,7 +151,7 @@ add_executable(test_encoder
     tests/mock_qei_sync.c
     App/Drivers/encoder/encoder.c
 )
-target_include_directories(test_encoder PRIVATE App/Drivers/encoder App/BSP Sim/Mocks tests)
+target_include_directories(test_encoder PRIVATE App/Drivers/encoder App/Inc Sim/Mocks tests)
 target_link_libraries(test_encoder PRIVATE m)
 target_compile_options(test_encoder PRIVATE -Wall -Wextra -Wshadow -g -O0)
 if(ENABLE_SANITIZERS)
